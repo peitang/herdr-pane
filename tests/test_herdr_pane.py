@@ -49,6 +49,9 @@ def payload(*rows):
 
 class SelectorTests(unittest.TestCase):
     def setUp(self):
+        rex = patch.object(app, "find_rex", return_value=None)
+        rex.start()
+        self.addCleanup(rex.stop)
         self.assertIsNotNone(app, "The selector implementation does not exist yet")
 
     def test_disabled_profiles_are_not_queried(self):

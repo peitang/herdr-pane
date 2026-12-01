@@ -162,7 +162,9 @@ def parse_agents(data, source):
 class QueryRunner:
     """Bound query time and terminate only subprocess groups created here."""
 
-    def __init__(self, herdr, timeout):
+    def __init__(self, herdr, timeout, *, name="Herdr", env=None):
+        self.name = name
+        self.env = env
         self.herdr = herdr
         self.timeout = timeout
         self.active = set()
@@ -219,32 +221,32 @@ class QueryRunner:
                 try:
                     process = subprocess.Popen(
                         [self.herdr] + args, stdin=subprocess.DEVNULL,
-                        stdout=output_file, stderr=error_file, start_new_session=True,
+                        stdout=output_file, stderr=error_file, start_new_session=True, env=self.env,
                     )
                 except OSError as error:
-                    raise PaneError("無法執行 Herdr") from error
+                    raise PaneError("無法執行 " + self.name) from error
                 self.active.add(process)
             try:
                 try:
                     process.wait(timeout=self.timeout)
                 except subprocess.TimeoutExpired:
                     self.stop(process)
-                    raise PaneError("查詢逾時；請確認主機、SSH 驗證及 Herdr server") from None
+                    raise PaneError("查詢逾時；請確認 {} 連線".format(self.name)) from None
                 except BaseException:
                     self.stop(process)
                     raise
                 if process.returncode:
                     code = self.error_code(error_file)
                     detail = ("；" + code) if code else ""
-                    raise PaneError("查詢失敗（exit {}{}）；請確認 Herdr server／SSH 連線".format(process.returncode, detail))
+                    raise PaneError("查詢失敗（exit {}{}）；請確認 {} 連線".format(process.returncode, detail, self.name))
                 output_file.seek(0)
                 output = output_file.read(8 * 1024 * 1024 + 1)
                 if len(output) > 8 * 1024 * 1024:
-                    raise PaneError("Herdr 回應超過允許大小")
+                    raise PaneError(self.name + " 回應超過允許大小")
                 try:
                     return json.loads(output)
                 except (ValueError, UnicodeError, RecursionError):
-                    raise PaneError("Herdr 沒有回傳有效 JSON") from None
+                    raise PaneError(self.name + " 沒有回傳有效 JSON") from None
             finally:
                 with self.lock:
                     self.active.discard(process)
@@ -527,19 +529,122 @@ def selection_index(text, count):
     return int(text) - 1
 
 
-def print_inventory(rows, errors, remote_count):
-    print("\nherdr-pane · 本機與遠端 agent\n")
+@dataclass(frozen=True)
+class RexPane:
+    session_id: str
+    block_id: str
+    session_label: str
+    block_label: str
+
+
+# One control connection retains the attached sessions until discovery finishes.
+# Use false for empty Lua arrays (an empty table encodes as a JSON object).
+REX_INVENTORY = """
+local reply, err = rex.call("session.attach_all", {event_scope="session"})
+assert(reply, err)
+local sessions = reply.sessions or {}
+if #sessions == 0 then return {empty=true} end
+for _, session in ipairs(sessions) do
+    local result, err = rex.call("session.list_blocks", {session_id=session.session_id})
+    assert(result, err)
+    local blocks = result.blocks or {}
+    session.blocks = #blocks > 0 and blocks or false
+end
+return sessions
+"""
+REX_UUID = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+
+
+def parse_rex_sessions(reply, caller_block):
+    if reply == {"empty": True}:
+        return []
+    if not isinstance(reply, list):
+        raise PaneError("本機 Rex 回應缺少 session 清單")
+    rows = []
+    for session in reply:
+        if not isinstance(session, dict) or not re.fullmatch(
+                "session:" + REX_UUID, str(session.get("session_id", ""))):
+            raise PaneError("本機 Rex 回傳了無效的 session ID")
+        blocks = session.get("blocks")
+        if blocks is False:
+            continue
+        if not isinstance(blocks, list):
+            raise PaneError("本機 Rex 回應缺少 block 清單")
+        for block in blocks:
+            if not isinstance(block, dict):
+                raise PaneError("本機 Rex 回傳了無效的 block")
+            if block.get("flavor") != "com.superlogical.terminal.shell":
+                continue
+            block_id = block.get("block_id")
+            if not isinstance(block_id, str) or not re.fullmatch("block:" + REX_UUID, block_id):
+                raise PaneError("本機 Rex 回傳了無效的 block ID")
+            if block_id != caller_block:
+                rows.append(RexPane(session["session_id"], block_id, display_text(session.get("label")),
+                                    display_text(block.get("label"))))
+    return rows
+
+
+def find_rex():
+    override = os.environ.get("HERDR_PANE_REX_CLI")
+    if override:
+        path = Path(override)
+        if path.is_absolute() and path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+        raise PaneError("HERDR_PANE_REX_CLI 必須是可執行檔的絕對路徑")
+    found = shutil.which("rex")
+    if found:
+        return found
+    path = Path("/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex")
+    if path.is_file() and os.access(path, os.X_OK):
+        return str(path)
+    return None
+
+
+def check_rex_caller(row, query):
+    # The shell launched for this block is in the picker's ancestry if the
+    # picker is running inside it, even with a missing or stale REX_BLOCK.
+    process = query(["--autostart=false", "block", "call", "-s", row.session_id,
+                     "-b", row.block_id, "process"])
+    child = process.get("child") if isinstance(process, dict) else None
+    pid = child.get("pid") if isinstance(child, dict) else None
+    if type(pid) is not int or pid <= 0:
+        raise PaneError("無法核對本機 Rex 終端的程序身分")
+    if pid in caller_pids():
+        raise PaneError("不能接上正在執行 herdr-pane 的 Rex 終端")
+
+
+def find_rex_helper():
+    for path in (Path(__file__).resolve().parent / "integrations/rex-local/attach-local",
+                 Path.home() / ".local/share/herdr-pane/rex-local/attach-local"):
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+    raise PaneError("找不到 Rex 連線工具，請依 README 安裝本機 Rex 元件")
+
+
+def rex_inventory(query):
+    reply = query(["--autostart=false", "do", "-e", REX_INVENTORY, "--json"])
+    return parse_rex_sessions(reply, os.environ.get("REX_BLOCK"))
+
+
+def print_inventory(rows, errors, remote_count, rex_rows=(), rex_only=False):
+    print("\nherdr-pane · 本機與遠端終端\n")
     for index, row in enumerate(rows, 1):
         print("{:>3}  {} / {}  |  {} · {}  [{}]".format(
             index, display_text(row.source.label), display_text(row.source.session),
             display_text(row.kind), display_text(row.name), display_text(row.status),
         ))
         print("     " + display_text(row.cwd))
-    if not rows:
+    if rex_rows or rex_only:
+        print("[Rex] 本機")
+        for index, row in enumerate(rex_rows, len(rows) + 1):
+            print("{:>3}  {} / {}  ({})".format(index, row.session_label, row.block_label, row.block_id[-8:]))
+    if not rex_rows and rex_only:
+        print("目前沒有可選的本機 Rex 終端。")
+    if not rows and not rex_only:
         print("目前沒有可連線的 agent。請先在 Herdr session 啟動 agent，或稍後刷新。")
     for error in errors:
         print("! " + display_text(error))
-    if not remote_count:
+    if not remote_count and not rex_only:
         print("\n遠端設定：herdr machine list --json")
         print("啟用已停用的連線：herdr machine enable PROFILE_ID")
         print("第一次設定遠端：herdr-pane --add-remote [SSH_TARGET]")
@@ -612,6 +717,7 @@ def main(argv=None):
     modes.add_argument("--add-remote", nargs="?", const="", metavar="SSH_TARGET", help="引導新增遠端後返回選單")
     modes.add_argument("--remove-remote", nargs="?", const="", metavar="PROFILE_ID", help="選號或指定 ID，確認後移除儲存的遠端連線")
     parser.add_argument("--remote-session", help="新增遠端時明確指定 session；未提供時詢問")
+    parser.add_argument("--backend", choices=("herdr", "rex"), help="只顯示指定來源的終端")
     parser.add_argument("--timeout", type=float, default=10, help="每個查詢的期限秒數（預設 10）")
     parser.add_argument("--version", action="version", version="herdr-pane 0.2.1")
     args = parser.parse_args(argv)
@@ -624,9 +730,26 @@ def main(argv=None):
             validate_session(args.remote_session)
         except PaneError as error:
             parser.error(str(error))
-    query = None
+    manage = args.add_remote is not None or args.remove_remote is not None
+    rex_only = args.backend == "rex"
+    if manage and rex_only:
+        parser.error("遠端設定僅適用於 Herdr")
+    query = rex_query = None
     try:
-        herdr = find_herdr()
+        rex = find_rex() if args.backend != "herdr" and not manage else None
+        if rex_only and not rex:
+            raise PaneError("找不到本機 Rex CLI")
+        herdr = None
+        if not rex_only:
+            try:
+                herdr = find_herdr()
+            except PaneError:
+                if not rex:
+                    raise
+        if rex:
+            env = dict(os.environ, REX_AUTOSTART="0")
+            env.pop("REX_SERVER", None)
+            rex_query = QueryRunner(rex, args.timeout, name="Rex", env=env)
         if not args.list and not (sys.stdin.isatty() and sys.stdout.isatty()):
             raise PaneError("請在互動終端執行；只看清單可使用 --list")
         if args.remove_remote is not None:
@@ -648,14 +771,22 @@ def main(argv=None):
                 return 130
             if setup_result:
                 print("遠端設定未完成；返回既有清單。")
-        query = QueryRunner(herdr, args.timeout)
-        ancestors = caller_pids()
+        query = QueryRunner(herdr, args.timeout) if herdr else None
+        ancestors = caller_pids() if query else set()
         while True:
             if not args.list:
                 print("正在查詢本機與已啟用遠端…", flush=True)
-            rows, errors, count = inventory(query)
+            rows, errors, count = inventory(query) if query else ([], [], 0)
             rows = exclude_own_terminal(rows, query, ancestors)
-            print_inventory(rows, errors, count)
+            rex_rows = []
+            if rex_query:
+                try:
+                    rex_rows = rex_inventory(rex_query)
+                except PaneError as error:
+                    if rex_only or not query:
+                        errors.append("本機 Rex：" + str(error))
+            print_inventory(rows, errors, count, rex_rows, rex_only or not query)
+            rows.extend(rex_rows)
             if args.list:
                 return 0 if rows or not errors else 1
             while True:
@@ -671,6 +802,16 @@ def main(argv=None):
                     return 0
                 row = rows[index]
                 try:
+                    if isinstance(row, RexPane):
+                        if not any((r.session_id, r.block_id) == (row.session_id, row.block_id)
+                                   for r in rex_inventory(rex_query)):
+                            raise PaneError("本機 Rex 終端已離開，請重新選號")
+                        check_rex_caller(row, rex_query)
+                        result = interactive_run([find_rex_helper(), row.session_id, row.block_id])
+                        if result == 0:
+                            return 0
+                        print("Rex 連線已結束（exit {}），請重新選號。".format(result))
+                        break
                     revalidate(row, query)
                     current_ancestors = caller_pids()
                     caller_match = has_caller_process(row, query, current_ancestors)
@@ -694,8 +835,9 @@ def main(argv=None):
                     print(error)
                 break
     except (KeyboardInterrupt, EOFError):
-        if query:
-            query.cancel()
+        for runner in (query, rex_query):
+            if runner:
+                runner.cancel()
         print("\n已取消。", file=sys.stderr)
         return 130
     except (PaneError, OSError) as error:

@@ -107,7 +107,12 @@ class CliIntegrationTests(unittest.TestCase):
             executable = self.root / name
             executable.write_text("#!" + sys.executable + "\n" + FAKE_CLI)
             executable.chmod(0o755)
+        # Keep the default mixed picker isolated from a developer's live Rex.
+        rex = self.root / "rex"
+        rex.write_text("#!/bin/sh\nprintf '%s\\n' '{\"empty\":true}'\n")
+        rex.chmod(0o755)
         self.env = dict(os.environ)
+        self.env["HERDR_PANE_REX_CLI"] = str(rex)
         self.env["PATH"] = str(self.root) + os.pathsep + self.env.get("PATH", "")
         self.env["HERDR_PANE_TEST_STATE"] = str(self.state_path)
         self.state = {

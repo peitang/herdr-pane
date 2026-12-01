@@ -1,0 +1,7 @@
+{
+  "name": "herdr-pane-rex-local",
+  "private": true,
+  "dependencies": {
+    "ws": "8.23.0"
+  }
+}

@@ -2,11 +2,11 @@
 
 ### 選一個編號，把 agent 接進目前的終端。
 
-`herdr-pane` 是 Herdr 的第三方命令列輔助工具：把本機目前 session 與已啟用遠端連線的 agent 整理成編號清單，選取後核對目標，再接上原本的單一終端。
+`herdr-pane` 是 Herdr 的第三方命令列輔助工具：把本機目前 session 與已啟用遠端連線的 Herdr agent，以及本機 Rex 的 shell pane 整理成編號清單，選取後核對目標，再接上原本的單一終端。
 
 **Herdr 本身已有跨機 agent 清單、遠端連線與 session 共享。** 本工具補的是「在目前 pane 選號、直接接上單一 agent」的操作流程，沒有新增 SSH 權限或多人協作協定；也不是 Herdr 官方專案。
 
-> **版本：0.2.1，供試用。** 程式可執行，67 項自動測試通過，已在 macOS 驗證本機／遠端清單與 SSH attach／detach。Linux、正式 staging、新帳號與 MFA 全流程尚未實測。
+> **本分支以 0.2.1 為基礎，加入本機 Rex 終端。** 74 項自動測試通過，並在 macOS 實際驗證 Rex 選號、畫面顯示與退出。Linux、正式 staging、新帳號與 MFA 全流程尚未實測。
 
 ![herdr-pane 操作總覽：收集 agent、選號、接上原終端](docs/diagrams/svg/00-overview.svg)
 
@@ -58,9 +58,33 @@ herdr-pane --timeout 5  # 每個查詢最多等待 5 秒
 
 清單列出主機、session、agent 類型／名稱、狀態與目錄。輸入編號連線，`r` 刷新，直接 Enter 離開。
 
-編號只屬於當次互動清單，不支援跨次執行的 `herdr-pane 1`。每筆遠端 profile 對應一個 session；不會自動掃描所有主機或所有 session。預設只列 agent，不列一般 shell。
+編號只屬於當次互動清單，不支援跨次執行的 `herdr-pane 1`。每筆遠端 profile 對應一個 session；不會自動掃描所有主機或所有 session。Herdr 來源只列 agent；本機 Rex 來源會列出 shell pane。
 
 接上後用 `Ctrl+B` 再按 `Q` detach。巢狀 Herdr 的前綴鍵可能先被外層接收，詳見 [疑難排解](docs/troubleshooting.md)。
+
+## 在目前終端接入本機 Rex
+
+啟動本機 Rex 並開啟一個 shell pane 後，執行 `herdr-pane --list` 即可查看本機 Rex 與 Herdr 的清單。只想看 Rex 時，使用 `herdr-pane --backend rex --list`。Rex 的本機查詢透過 Unix socket 連線，不需要 SSH 或 Tailscale。
+
+若要選號接入 Rex，請先安裝 Node.js 18 以上與 npm，然後在專案目錄執行：
+
+```sh
+npm ci --omit=dev --ignore-scripts --prefix integrations/rex-local
+python3 herdr_pane.py --backend rex
+```
+
+若已把 `herdr-pane` 安裝到 `~/.local/bin`，請將對應版本的輔助程式也安裝到本機：
+
+```sh
+rex_helper_dir="$HOME/.local/share/herdr-pane/rex-local"
+mkdir -p "$rex_helper_dir"
+install -m 755 integrations/rex-local/attach-local "$rex_helper_dir/"
+install -m 644 integrations/rex-local/terminal.mjs integrations/rex-local/package*.json "$rex_helper_dir/"
+npm ci --omit=dev --ignore-scripts --prefix "$rex_helper_dir"
+herdr-pane --backend rex
+```
+
+選擇 shell 的編號即可在目前終端查看並操作該 pane。輸入會送到選取的 shell；按 **Ctrl+]** 可離開並保留原本的 shell。一般 Herdr agent 仍沿用 **Ctrl+B** 再按 **Q** 的離開方式。
 
 ## 第一次設定遠端
 
@@ -131,11 +155,11 @@ herdr machine remove PROFILE_ID   # 移除這筆儲存的連線
 python3 -m unittest discover -s tests -v
 ```
 
-67 項測試涵蓋多來源清單、設定／目標變更、逾時與取消、參數及顯示文字處理、選單快照、新增遠端委派，以及移除確認／取消、設定變更與結果核對。SSH 連線與正常 detach 另以隔離終端實測。完整範圍與未測項目見 [驗證紀錄](docs/document-review.md)。
+74 項測試涵蓋本機 Rex 清單與選號、Unix socket 連線條件、多來源清單、設定／目標變更、逾時與取消、參數及顯示文字處理、選單快照、新增遠端委派，以及移除確認／取消、設定變更與結果核對。SSH 連線與正常 detach 另以隔離終端實測。完整範圍與未測項目見 [驗證紀錄](docs/document-review.md)。
 
 ## New components
 
-單一可安裝程式 `herdr_pane.py`、標準 unittest 測試、操作文件與四張 SVG／Mermaid 流程圖。沒有新增常駐服務或自動化部署；只在遠端可能自接時建立短暫核對程序，連線結束或取消後回收。
+主程式 `herdr_pane.py`、選用的本機 Rex 終端輔助程式、標準 unittest 測試、操作文件與四張 SVG／Mermaid 流程圖。沒有新增常駐服務或自動化部署；只在遠端可能自接時建立短暫核對程序，連線結束或取消後回收。
 
 ## Reference
 
