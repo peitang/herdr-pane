@@ -80,7 +80,7 @@ herdr-pane --add-remote build-box --remote-session review
 
 本工具會詢問 SSH 位置與 session，再交給 `herdr machine add`。它明確指定 session，**沒有原生 0.9.5 的 session 自動探索選單**。名稱不存在時，原生流程可能建立並啟動新 session；請確認名稱並自行回答 SSH 驗證、安裝或替換 server 的提示。`build-box` 與 `review` 都是示範名稱。
 
-完整步驟見 [首次連線指南](docs/connection-guide.md)。
+完整步驟見 [首次連線指南](docs/connection-guide.md)。若由遠端主動建立 Rex 回程連線，請見[透過 Rex 轉送連入遠端](docs/connection-guide.md#透過-rex-轉送連入遠端)。
 
 ## 移除或停用遠端
 

@@ -71,6 +71,47 @@ Host build-box
 
 有自訂埠號、代理、金鑰或驗證政策時，沿用自己的 SSH 設定，不在啟動器內寫死環境專屬值。
 
+## 透過 Rex 轉送連入遠端
+
+假設你坐在 A，要用 Herdr 操作 B。若 A 已能用 SSH 直連 B，可直接在 Herdr 加入既有的 SSH 別名。以下流程適用於 B 能連到 A 的 Rex、A 需要透過這條連線回到 B 的情況。
+
+1. **在 B 建立轉送。** 確認 B 的 SSH 服務已啟用，你的帳號有登入權限。在 B 的 Rex 開啟本機終端，將下方的示範網址換成 A 的 Rex 網址，再執行指令。挑選 A 上未使用的連接埠，以下以 `22022` 為例。
+
+   ```sh
+   rex -S https://receiver.example.invalid forward share --bind 127.0.0.1 --port 22022 127.0.0.1:22
+   ```
+
+   左側的監聽位址在 A，右側的 SSH 服務在 B。等 Rex 顯示 `127.0.0.1:22022` 後，讓指令保持執行。綁定 loopback 可讓入口只在 A 本機接聽。
+
+2. **在 A 設定 SSH 別名。** 將下例加入 A 的 `~/.ssh/config`。帳號與金鑰路徑均為示意，請改用平常登入 B 的設定，埠號須與第一步相同。
+
+   ```sshconfig
+   Host lab-via-rex
+       HostName 127.0.0.1
+       Port 22022
+       User developer
+       IdentityFile ~/.ssh/example_lab_key
+       IdentitiesOnly yes
+   ```
+
+3. **在 A 驗證並加入 Herdr。** 先執行 `ssh lab-via-rex`，首次連線時核對 B 的 SSH 主機金鑰。成功登入後輸入 `exit` 回到 A，再執行：
+
+   ```sh
+   herdr machine add lab-via-rex
+   herdr-pane --list
+   ```
+
+   若 A 的 Rex 也要連到 B，可在 **Add Remote Host** 使用 `ssh://lab-via-rex`，讓兩個工具沿用同一組 SSH 設定。此連線的 **Forwards** 欄可留空。
+
+### 清單只有部分來源成功時
+
+| 現象 | 如何判讀與處理 |
+| --- | --- |
+| SSH 顯示 `Connection refused` | 確認 B 的轉送仍在執行、A 使用的埠號與 Rex 輸出一致，且 B 的 SSH 服務正在接聽。 |
+| Herdr 能列出 agent，但 Rex 查詢顯示 `Permission denied` | 對照兩邊儲存的 SSH 目標。直接使用 loopback 網址時，OpenSSH 不會套用只寫在別名底下的專用金鑰。可讓兩邊都使用同一別名。 |
+| 新 profile 成功，舊區網 profile 逾時 | 用 `herdr machine list --json` 核對來源。暫時用不到的舊連線可用 `herdr machine disable PROFILE_ID` 停用，日後用 `herdr machine enable PROFILE_ID` 恢復。 |
+| 只有 local 回報 `server_not_running` | 本機 Herdr server 未執行。遠端已列出的 agent 仍可選取。 |
+
 ## 原生功能依據
 
 Herdr 0.9.5 的 `machine add` 文件描述互動式 session 選擇；0.9.1 文件則描述 default 與明確的 `--remote-session` 參數。兩者都可能在設定時啟動遠端背景 server，並在需要替換執行中 server 時詢問使用者。參考 [0.9.5 文件](https://raw.githubusercontent.com/herdrdev/herdr/v0.9.5/docs/next/website/src/content/docs/connecting-machines.mdx) 與 [0.9.1 文件](https://raw.githubusercontent.com/herdrdev/herdr/v0.9.1/docs/next/website/src/content/docs/connecting-machines.mdx)。本工具固定明確指定 session，不依賴版本判斷。不同版本字串本身不代表一定需要替換 server；應檢查實際相容能力。
